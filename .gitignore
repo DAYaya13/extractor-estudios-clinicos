@@ -1,0 +1,7 @@
+pdfs/
+*.xlsx
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
