@@ -1,95 +1,124 @@
-# Extractor de estudios clínicos → Excel
+# Extractor de estudios clínicos → base de datos
 
-Extrae automáticamente las variables de informes de poligrafía respiratoria en PDF y las consolida en una hoja de cálculo lista para analizar.
+Sistema que convierte informes de poligrafía en PDF y cuestionarios en papel en una base de datos lista para analizar.
 
 ---
 
 ## El problema
 
-Un consultorio de neumología recibe alrededor de **300 estudios de sueño al mes** por correo electrónico, provenientes de tres fuentes distintas. Cada estudio llega en dos partes: el informe del equipo en PDF y los cuestionarios clínicos llenados a mano.
+Un consultorio de neumología recibe alrededor de **300 estudios de sueño al mes** por correo electrónico. Cada estudio llega en dos partes: el informe del equipo en PDF y los cuestionarios clínicos llenados a mano.
 
-Capturar cada estudio a mano tomaba entre 10 y 15 minutos. A ese ritmo, la mayoría de los estudios nunca llegaba a registrarse: solo se capturaban los casos urgentes, y el resto se archivaba sin análisis.
+Capturar un estudio a mano toma entre 10 y 15 minutos. A ese ritmo la mayoría nunca llegaba a registrarse: solo se capturaban los casos urgentes y el resto se archivaba sin análisis.
 
-El costo real no era el tiempo de captura. Era **la información que nunca se miraba**.
+El costo real no era el tiempo de captura. Era **la información que nunca se miraba**: comorbilidades cruzadas con severidad, tendencias por sucursal, pacientes que quedaron sin seguimiento.
 
 ---
 
-## La solución
+## Las tres piezas
 
-El informe del equipo es un PDF digital: el texto ya está dentro del archivo. No requiere OCR, sino localizar cada dato por su etiqueta, porque las líneas del reporte mezclan dos columnas de información.
+| Archivo | Qué hace |
+|---|---|
+| `extraer_apnealink.py` | Lee el informe del equipo en PDF y devuelve 57 variables |
+| `leer_cuestionario.py` | Lee los cuestionarios escaneados con un modelo de visión |
+| `cargar_a_base.py` | Escribe los resultados en la base de datos |
+
+Son dos problemas técnicos distintos y por eso hay dos lectores.
+
+### El informe del equipo: texto, no imagen
+
+El PDF que genera el equipo es un documento digital: el texto ya está adentro del archivo. No requiere OCR. La dificultad es que cada renglón mezcla dos columnas de información, así que no sirve leer por posición — hay que buscar cada dato por su etiqueta.
 
 ```python
-# Busca la etiqueta y toma el número que le sigue,
-# sin importar qué más haya en la misma línea
-fila["IAH"] = buscar_numero(texto, r"IAH\*?:\s*([\d.]+)")
+# Encuentra el valor sin importar qué más haya en la misma línea
+d["iah"] = buscar(texto, r"IAH\*?:\s*([\d.]+)", tipo=float)
 ```
 
-El script recorre una carpeta de PDF, extrae **41 variables por informe** y genera un Excel con una fila por estudio.
+Precisión: **53 de 57 campos** en los informes de prueba, sin intervención humana.
+
+### Los cuestionarios: imagen, no texto
+
+Los cuestionarios son fotografías de papel con marcas hechas a mano. Aquí no hay texto que buscar: hay que **mirar** la hoja. Eso lo hace un modelo de visión.
+
+Y aquí está la decisión de diseño que importa: el modelo está obligado a declarar cuándo no está seguro.
+
+```
+- Usa "baja" siempre que haya dos marcas, una marca corrida entre dos
+  opciones, un tachón, o el renglón esté en blanco.
+- NUNCA adivines. Si dudas, es preferible null con confianza "baja".
+```
+
+Un lector que nunca duda es peligroso: siempre entrega una respuesta, aunque esté mal. Este marca los reactivos ambiguos y el total no se calcula hasta que una persona los valide.
 
 ---
 
-## Lo que lo hace confiable
+## Privacidad por diseño
 
-Un sistema que procesa datos clínicos no puede inventar valores. Este marca cada fila con dos campos de control:
+Los informes traen nombre, fecha de nacimiento y datos de identificación del paciente.
 
-| Campo | Significado |
-|---|---|
-| `CAMPOS_VACIOS` | Cuántas variables no se encontraron |
-| `REVISAR` | Marca el informe cuando faltan más de 3 |
+**Por defecto el sistema no los extrae.** La base se vincula por identificador de estudio contra el expediente del consultorio, que es donde esa información debe vivir.
 
-Si un PDF no corresponde al formato esperado, se registra y el proceso continúa con los demás en lugar de detenerse o contaminar la base con datos incorrectos.
+```python
+INCLUIR_IDENTIFICACION = False
+```
 
-**Y no extrae nombre, domicilio ni datos de identificación del paciente.** La vinculación se hace por identificador de estudio contra el expediente del consultorio, que es donde esa información debe vivir.
+Se activa únicamente cuando el sistema corre dentro de la infraestructura del consultorio y existe un convenio de tratamiento de datos firmado.
 
 ---
 
-## Variables extraídas
+## La base de datos
 
-- **Índices respiratorios:** IAH, IR, índice de apneas, IAO, IAC, IAM, índice de hipopnea, IDO
-- **Conteos:** apneas totales, obstructivas, centrales, mixtas, hipopneas, ronquidos, desaturaciones
-- **Saturación:** promedio, más baja, basal, minutos bajo 90 %, 85 % y 80 %
-- **Pulso:** mínimo, máximo, promedio
-- **Registro:** fechas, duraciones, estado del análisis, datos antropométricos
+`base_estudios_plantilla.xlsx` — once hojas vinculadas por identificador:
+
+- **01_Pacientes** — registro maestro
+- **02_Poligrafia** — 84 columnas con las variables del informe
+- **03 a 07** — STOP-BANG, SACS, Epworth, ISI y Berlín, cada instrumento con sus reactivos y su puntaje calculado
+- **08_Resumen** — vista consolidada por estudio
+- **09_Control_Captura** — qué se capturó, qué falta, qué requiere revisión
+
+La plantilla viene vacía, con una fila de ejemplo.
 
 ---
 
 ## Uso
 
 ```bash
-pip install pdfplumber openpyxl
+pip install -r requirements.txt
 ```
 
-Colocar los PDF en una carpeta, ajustar la configuración al inicio del script y ejecutar:
+Extraer un informe:
 
 ```bash
-python extraer_apnealink.py
+python extraer_apnealink.py informe.pdf
 ```
 
+Leer un cuestionario escaneado (requiere `ANTHROPIC_API_KEY`):
+
+```bash
+python leer_cuestionario.py escaneo.pdf 5
 ```
-Se encontraron 2 archivo(s).
 
-  [ok] informe_01.pdf  ->  IAH = 1.4
-  [ok] informe_02.pdf  ->  IAH = 0.7
+Cargar a la base:
 
-Listo: ./apnealink_extraido.xlsx
-   Informes procesados: 2
-   Marcados para revisar: 0
+```bash
+python cargar_a_base.py base_estudios_plantilla.xlsx informe1.pdf informe2.pdf
 ```
 
 ---
 
-## Resultado
+## Lo que el sistema encontró y la captura manual no
 
-En pruebas con informes reales: **41 variables extraídas, cero campos vacíos, cero errores.**
+Entre los archivos de prueba aparecieron **dos informes del mismo registro con resultados distintos**: uno analizado automáticamente por el equipo y otro editado manualmente por el especialista. Los índices no coinciden entre ambos.
 
-El sistema también detectó algo que la captura manual no distinguía: dos informes del mismo registro con resultados distintos, uno analizado automáticamente y otro editado por el especialista. Sin esa distinción, la base de datos habría mezclado ambas versiones.
+Capturados a mano sin distinguir cuál es cuál, la base habría mezclado las dos versiones. El campo `estado_analisis` los separa.
 
----
-
-## Sobre los datos
-
-Este repositorio no contiene información de pacientes. Los ejemplos mostrados son valores de prueba.
+Ese tipo de hallazgo es la razón por la que conviene revisar los documentos antes de escribir el código.
 
 ---
 
-**Yaya Domínguez** — [LinkedIn](https://linkedin.com/in/yaya-dominguez-p) · info@360-mentora.com
+## Archivos de prueba
+
+`pdfs_ejemplo/` contiene dos informes generados con datos completamente ficticios, más el script que los genera. Este repositorio no contiene información de pacientes.
+
+---
+
+**Yaya Domínguez** — [LinkedIn](https://linkedin.com/in/yaya-dominguez-p) · [360-mentora.com](https://360-mentora.com) · info@360-mentora.com
